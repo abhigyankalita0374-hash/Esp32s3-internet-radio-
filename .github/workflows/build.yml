@@ -1,0 +1,33 @@
+name: Build ESP32-S3 firmware
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+
+      - name: Install ESP32 core
+        run: |
+          URL=https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index --additional-urls $URL
+          arduino-cli core install esp32:esp32@3.3.7 --additional-urls $URL
+
+      - name: Install libraries
+        run: |
+          mkdir -p ~/Arduino/libraries
+          # Audio library version used by radio.ino
+          git clone --depth 1 --branch 3.4.7 https://github.com/schreibfaul1/ESP32-audioI2S ~/Arduino/libraries/ESP32-audioI2S
+
+      - name: Compile
+        run: |
+          # Settings for an N16R8 board (16 MB flash, 8 MB PSRAM)
+          arduino-cli compile \
+            --fqbn esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,PartitionScheme=app3M_fat9M_16MB,CDCOnBoot=cdc \
+            --output-dir out radio
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: out/*.merged.bin
