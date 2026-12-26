@@ -5,6 +5,7 @@
 #include <ESPmDNS.h>
 #include <Preferences.h>
 #include "Audio.h"
+#include "ui.h"
 
 Audio audio;
 WebServer server(80);
@@ -22,6 +23,18 @@ String ssid, pass, stations;
 int pBclk, pLrc, pDout, pBtn, volume, current;
 bool apMode = false, wantPlay = true;
 unsigned long lastOk = 0, apStart = 0;
+int bass, mid, tre, bal, mono;
+char title[128] = "";
+
+void audioInfo(Audio::msg_t m) {
+  if (m.e == Audio::evt_streamtitle) strlcpy(title, m.msg, sizeof(title));
+}
+
+void applySound() {
+  audio.setTone(bass, mid, tre);
+  audio.setBalance(bal);
+  audio.forceMono(mono);
+}
 
 String esc(String s) {
   s.replace("&", "&amp;"); s.replace("<", "&lt;");
@@ -52,6 +65,7 @@ bool getStation(int idx, String &name, String &url) {
     if (n++ != idx) continue;
     int bar = line.indexOf('|');
     name = bar < 0 ? line : line.substring(0, bar);
+    if (name.startsWith("*")) name.remove(0, 1);
     url  = bar < 0 ? line : line.substring(bar + 1);
     url.trim();
     return true;
@@ -66,6 +80,7 @@ void play(int idx) {
   wantPlay = true;
   prefs.putInt("current", current);
   audio.stopSong();
+  title[0] = 0;
   audio.connecttohost(url.c_str());
   lastOk = millis();
 }
@@ -108,22 +123,51 @@ void setupPage() {
 }
 
 void dashboard() {
-  if (apMode) { setupPage(); return; }
-  String name, url, h = head() + "<h2>ESP32 Radio</h2>";
-  if (wantPlay && getStation(current, name, url)) {
-    h += "<p>" + String(audio.isRunning() ? "Playing: " : "Connecting: ") + esc(name) + "</p>";
-  } else h += "<p>Stopped</p>";
+  if (apMode) setupPage();
+  else server.send_P(200, "text/html", PAGE);
+}
 
-  for (int i = 0; getStation(i, name, url); i++) {
-    h += "<form method=post action=/play><button name=i value=" + String(i) + ">" + esc(name) + "</button></form>";
+String json(String v) {
+  v.replace("\\", "\\\\"); v.replace("\"", "\\\"");
+  v.replace("\n", "\\n");  v.replace("\r", ""); v.replace("\t", " ");
+  return v;
+}
+
+void apiState() {
+  String j = "{\"list\":\"" + json(stations) + "\",\"title\":\"" + json(title) + "\"";
+  auto add = [&](const char *k, long v) { j += String(",\"") + k + "\":" + v; };
+  add("cur", current); add("want", wantPlay); add("on", audio.isRunning());
+  add("buf", audio.inBufferFilled()); add("vol", volume);
+  add("bass", bass); add("mid", mid); add("tre", tre); add("bal", bal); add("mono", mono);
+  add("rssi", WiFi.RSSI()); add("heap", ESP.getFreeHeap() / 1024);
+  add("psram", ESP.getFreePsram() / 1024); add("up", millis() / 60000);
+  j += ",\"chip\":\"" + String(ESP.getChipModel()) + "\",\"ip\":\"" + WiFi.localIP().toString() + "\"}";
+  server.send(200, "application/json", j);
+}
+
+void setNum(const char *key, int &var, int v, int lo, int hi) {
+  var = constrain(v, lo, hi);
+  prefs.putInt(key, var);
+}
+
+void apiCmd() {
+  String c = server.arg("c");
+  int v = server.arg("v").toInt();
+  if (c == "play") play(v);
+  else if (c == "stop") { wantPlay = false; audio.stopSong(); title[0] = 0; }
+  else if (c == "vol") { setNum("volume", volume, v, 0, 21); audio.setVolume(volume); }
+  else if (c == "bass") setNum("bass", bass, v, -12, 6);
+  else if (c == "mid") setNum("mid", mid, v, -12, 6);
+  else if (c == "tre") setNum("tre", tre, v, -12, 6);
+  else if (c == "bal") setNum("bal", bal, v, -16, 16);
+  else if (c == "mono") setNum("mono", mono, v, 0, 1);
+  else if (c == "flat") {
+    setNum("bass", bass, 0, 0, 0); setNum("mid", mid, 0, 0, 0);
+    setNum("tre", tre, 0, 0, 0);   setNum("bal", bal, 0, 0, 0);
   }
-  h += "<form method=post action=/stop><button>Stop</button></form>";
-  h += "<form method=post action=/volume><label>Volume<input type=range name=v min=0 max=21 value=" +
-       String(volume) + " onchange=this.form.submit()></label></form>";
-  h += "<h3>Stream links</h3><p>One per line: Name|URL</p><form method=post action=/stations>"
-       "<textarea name=list rows=8 maxlength=3500>" + esc(stations) + "</textarea><button>Save list</button></form>";
-  h += "<a href=/setup>WiFi and pin setup</a>";
-  server.send(200, "text/html", h);
+  applySound();
+  server.send(200, "text/plain", "OK");
+  if (c == "reboot") { delay(500); ESP.restart(); }
 }
 
 void save() {
@@ -147,20 +191,15 @@ void startWeb() {
   server.on("/", HTTP_GET, dashboard);
   server.on("/setup", HTTP_GET, setupPage);
   server.on("/save", HTTP_POST, save);
-  server.on("/play", HTTP_POST, []() { play(server.arg("i").toInt()); redirectHome(); });
-  server.on("/stop", HTTP_POST, []() { wantPlay = false; audio.stopSong(); redirectHome(); });
-  server.on("/volume", HTTP_POST, []() {
-    volume = constrain((int)server.arg("v").toInt(), 0, 21);
-    audio.setVolume(volume);
-    prefs.putInt("volume", volume);
-    redirectHome();
-  });
-  server.on("/stations", HTTP_POST, []() {
+  server.on("/api/state", HTTP_GET, apiState);
+  server.on("/api/cmd", HTTP_POST, apiCmd);
+  server.on("/api/stations", HTTP_POST, []() {
     stations = server.arg("list");
     stations.replace("\r", "");
     prefs.putString("stations", stations);
-    current = 0;
-    redirectHome();
+    current = server.arg("cur").toInt();
+    prefs.putInt("current", current);
+    server.send(200, "text/plain", "OK");
   });
   server.onNotFound([]() {
     if (apMode) setupPage();
@@ -201,6 +240,9 @@ void setup() {
   pBtn     = prefs.getInt("btn", -1);
   volume   = prefs.getInt("volume", 12);
   current  = prefs.getInt("current", 0);
+  bass = prefs.getInt("bass", 0); mid = prefs.getInt("mid", 0);
+  tre  = prefs.getInt("tre", 0);  bal = prefs.getInt("bal", 0);
+  mono = prefs.getInt("mono", 0);
   if (pBtn >= 0) pinMode(pBtn, INPUT_PULLUP);
 
   WiFi.mode(WIFI_STA);
@@ -212,6 +254,8 @@ void setup() {
 
   audio.setPinout(pBclk, pLrc, pDout);
   audio.setVolume(volume);
+  applySound();
+  Audio::audio_info_callback = audioInfo;
   audio.setConnectionTimeout(3000, 5000);
 
   if (WiFi.status() == WL_CONNECTED) {
